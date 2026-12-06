@@ -14,6 +14,7 @@ Steps:
 Usage:
     uv run python -m src.training.train            # logs to MLflow
     uv run python -m src.training.train --no-mlflow
+    uv run python -m src.training.train --gcs      # also writes the report to GCS
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import json
 import os
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +46,7 @@ from .features import (
     TARGET_RETURN,
     build_features,
 )
+from ..ingestion.storage import get_store
 from .models import Candidate, candidates
 
 EXPERIMENT = "gpu-buy-wait"
@@ -242,8 +245,18 @@ def _importance(c: Candidate) -> pd.DataFrame | None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--no-mlflow", action="store_true", help="skip MLflow logging/registry")
+    p.add_argument("--gcs", action="store_true",
+                   help="also write summary.json and model_comparison.csv to the GCS bucket")
     args = p.parse_args()
+    store = get_store(gcs=True) if args.gcs else None  # fail before training, not after
     summary = run(use_mlflow=not args.no_mlflow)
+    if store:
+        prefix = f"training/date={date.today().isoformat()}"
+        store.upload_bytes(f"{prefix}/summary.json",
+                           json.dumps(summary, indent=2, default=str).encode())
+        comparison = pd.DataFrame(summary["comparison"]).to_csv(index=False)
+        store.upload_bytes(f"{prefix}/model_comparison.csv", comparison.encode())
+        print(f"report -> {store.uri(prefix)}/")
     sys.exit(0 if summary["quality_gate"] else 2)
 
 

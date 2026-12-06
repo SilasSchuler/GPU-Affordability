@@ -6,6 +6,12 @@ labels:
   stage: transformation
   source: gpu_deals
 
+inputs:
+  - id: gcs
+    type: BOOL
+    defaults: true
+    description: Write raw files to the GCS bucket and tables to BigQuery (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
+
 concurrency:
   limit: 1
   behavior: QUEUE
@@ -28,6 +34,9 @@ pluginDefaults:
         MINIO_ENDPOINT: http://objectstorage:9000
         MINIO_ADMIN: "{{ envs.minio_admin }}"
         MINIO_SECRET: "{{ envs.minio_secret }}"
+        GCS_BUCKET: "{{ envs.gcs_bucket }}"
+        BQ_DATASET: "{{ envs.bq_dataset }}"
+        GCP_KEY_JSON: "{{ inputs.gcs ? secret('GCP_KEY') : '' }}"
 
 # Kestra starts the container in its own task folder, so --directory points uv at the project in /app.
 # `build` without --date rebuilds every snapshot date.
@@ -40,7 +49,7 @@ tasks:
       interval: PT5M
       maxAttempt: 2
     commands:
-      - uv run --directory /app --no-sync python -m src.transformation.gpu_deals build
+      - "uv run --directory /app --no-sync python -m src.transformation.gpu_deals build{{ inputs.gcs ? ' --gcs' : '' }}"
 
 triggers:
   - id: sunday_0800

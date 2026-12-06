@@ -1,11 +1,13 @@
 [project]
 name = "gpu-availability"
 version = "0.1.0"
-description = "Add your description here"
+description = "DENG Project classifying if GPU's should be bought now or later."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "boto3>=1.43.113",
+    "google-cloud-bigquery[pandas]>=3.47.1",
+    "google-cloud-storage>=3.17.3",
     "lightgbm>=4.7.0",
     "mlflow-skinny==3.17.0",
     "pandas>=3.1.1",
@@ -15,3 +17,12 @@ dependencies = [
     "scikit-learn>=1.9.1",
     "skops>=0.16.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
