@@ -17,6 +17,7 @@ import argparse
 import sys
 
 from ..ingestion.db import STAGING_SCHEMA_LOCK, get_conn
+from ..ingestion.warehouse import copy_to_bigquery
 
 TARGET = "staging.model_releases"
 
@@ -75,10 +76,13 @@ def build() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m src.transformation.model_releases")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("build", help="rebuild staging.model_releases from raw")
-    parser.parse_args()
+    b = sub.add_parser("build", help="rebuild staging.model_releases from raw")
+    b.add_argument("--gcs", action="store_true", help="also copy the table to BigQuery")
+    args = parser.parse_args()
     count = build()
     print(f"model_releases: built {count} rows -> {TARGET}")
+    if args.gcs:
+        copy_to_bigquery(TARGET)
 
 
 if __name__ == "__main__":

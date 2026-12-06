@@ -5,8 +5,8 @@ Modes:
              when the sha256 changed (tracked in raw.source_versions)
   snapshot — load a local CSV file (offline fallback / exact reproduction)
 
-Lands the raw file in MinIO (raw/epoch-ai/load_date=...) and one JSONB row
-per record in raw.epoch_models. Idempotent per load_date; new days = new
+Lands the raw file in MinIO (raw/epoch-ai/load_date=...), or in the GCS
+bucket with --gcs, and one JSONB row per record in raw.epoch_models. Idempotent per load_date; new days = new
 versions. No filtering here — the >= 2020 business rule lives in
 src/transformation/model_releases.py.
 """
@@ -31,7 +31,7 @@ from .db import (
     get_source_hash,
     set_source_hash,
 )
-from .storage import ensure_bucket, get_client, upload_bytes
+from .storage import RawStore, get_store
 
 SOURCE = "epoch_models"
 CSV_NAME = "notable_ai_models.csv"
@@ -55,8 +55,10 @@ def validate(records: list[dict], fieldnames: list[str]) -> None:
         raise ValueError("epoch csv rejected: " + "; ".join(problems))
 
 
-def load_csv(raw_bytes: bytes, filename: str, day: date, mode: str) -> int:
-    """Validate, then land one CSV version in MinIO + Postgres. Returns row count.
+def load_csv(
+    raw_bytes: bytes, filename: str, day: date, mode: str, store: RawStore
+) -> int:
+    """Validate, then land one CSV version in `store` + Postgres. Returns row count.
 
     Everything runs inside IngestionRun, so a rejected file is logged as
     'failed' in raw.ingestion_log. The caller saves the sha256 only after this
@@ -71,9 +73,7 @@ def load_csv(raw_bytes: bytes, filename: str, day: date, mode: str) -> int:
             records = list(reader)
             validate(records, reader.fieldnames or [])
 
-            s3 = get_client()
-            ensure_bucket(s3)
-            upload_bytes(s3, minio_key(day), raw_bytes)
+            store.upload_bytes(minio_key(day), raw_bytes)
 
             with conn.cursor() as cur:
                 cur.execute(
@@ -97,7 +97,7 @@ def hash_of(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
-def mode_fetch(day: date) -> None:
+def mode_fetch(day: date, store: RawStore) -> None:
     """Download the current upstream CSV; load only if changed."""
     resp = requests.get(EPOCH_CSV_URL, timeout=120)
     resp.raise_for_status()
@@ -117,37 +117,55 @@ def mode_fetch(day: date) -> None:
     finally:
         conn.close()
 
-    rows = load_csv(raw_bytes, CSV_NAME, day, mode="fetch")
+    rows = load_csv(raw_bytes, CSV_NAME, day, mode="fetch", store=store)
     conn = get_conn()
     try:
         set_source_hash(conn, SOURCE, content_hash)
     finally:
         conn.close()
-    print(f"fetch: {day} changed -> loaded {rows} rows ({content_hash[:12]}…)")
+    print(
+        f"fetch: {day} changed -> loaded {rows} rows ({content_hash[:12]}…) "
+        f"to {store.uri(minio_key(day))}"
+    )
 
 
-def mode_snapshot(csv_path: Path, day: date) -> None:
-    rows = load_csv(csv_path.read_bytes(), csv_path.name, day, mode="snapshot")
-    print(f"snapshot: {day} ok ({rows} rows from {csv_path.name})")
+def mode_snapshot(csv_path: Path, day: date, store: RawStore) -> None:
+    rows = load_csv(
+        csv_path.read_bytes(), csv_path.name, day, mode="snapshot", store=store
+    )
+    print(
+        f"snapshot: {day} ok ({rows} rows from {csv_path.name}) "
+        f"to {store.uri(minio_key(day))}"
+    )
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="mode", required=True)
 
-    sp = sub.add_parser("fetch", help="download the upstream CSV (hash-checked)")
+    gcs = argparse.ArgumentParser(add_help=False)
+    gcs.add_argument(
+        "--gcs",
+        action="store_true",
+        help="land the raw file in the GCS bucket (GCS_BUCKET) instead of local MinIO",
+    )
+
+    sp = sub.add_parser(
+        "fetch", parents=[gcs], help="download the upstream CSV (hash-checked)"
+    )
     sp.add_argument("--date", type=date.fromisoformat, default=None)
 
-    sp = sub.add_parser("snapshot", help="load a local CSV file")
+    sp = sub.add_parser("snapshot", parents=[gcs], help="load a local CSV file")
     sp.add_argument("--file", type=str, default=str(EPOCH_CSV))
     sp.add_argument("--date", type=date.fromisoformat, default=None)
 
     args = p.parse_args()
     today = date.today()
+    store = get_store(gcs=args.gcs)
     if args.mode == "fetch":
-        mode_fetch(args.date or today)
+        mode_fetch(args.date or today, store)
     elif args.mode == "snapshot":
-        mode_snapshot(Path(args.file), args.date or today)
+        mode_snapshot(Path(args.file), args.date or today, store)
 
 
 if __name__ == "__main__":

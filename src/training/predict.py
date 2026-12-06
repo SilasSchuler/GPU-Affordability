@@ -10,6 +10,7 @@ Rerunnable: DELETE + INSERT for the scored date, in one transaction.
 Usage:
     uv run python -m src.training.predict                    # latest date
     uv run python -m src.training.predict --date 2026-11-18
+    uv run python -m src.training.predict --gcs              # also copy to BigQuery
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import pandas as pd
 from psycopg2.extras import execute_values
 
 from ..ingestion.db import get_conn
+from ..ingestion.warehouse import copy_to_bigquery
 from .features import NUMERIC_FEATURES, build_features
 from .train import REGISTERED_MODEL
 
@@ -141,8 +143,11 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--date", type=date.fromisoformat, default=None,
                    help="snapshot date to score (default: latest in staging.gpu_daily_prices)")
+    p.add_argument("--gcs", action="store_true", help=f"also copy {TARGET} to BigQuery")
     args = p.parse_args()
     run(args.date)
+    if args.gcs:
+        copy_to_bigquery(TARGET, partition_field="snapshot_date", clustering=["chipset"])
 
 
 if __name__ == "__main__":

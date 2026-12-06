@@ -6,6 +6,9 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "boto3>=1.43.113",
+    "boto3-stubs~=1.43.113",
+    "google-cloud-bigquery[pandas]>=3.47.1",
+    "google-cloud-storage>=3.17.3",
     "lightgbm>=4.7.0",
     "mlflow-skinny==3.17.0",
     "pandas>=3.1.1",

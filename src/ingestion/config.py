@@ -46,5 +46,12 @@ class Settings:
     minio_admin: str = os.getenv("MINIO_ADMIN", "minioadmin")
     minio_secret: str = os.getenv("MINIO_SECRET", "")
 
+    # Only read with --gcs
+    gcs_bucket: str = os.getenv("GCS_BUCKET", "")
+    bq_dataset: str = os.getenv("BQ_DATASET", "gpu_analytics")
+    # Content of the gpu-pipeline key. Kestra passes it this way because its
+    # task containers can't see a key file on the host.
+    gcp_key_json: str = os.getenv("GCP_KEY_JSON", "")
+
 
 SETTINGS = Settings()

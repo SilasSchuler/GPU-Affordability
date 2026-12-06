@@ -20,6 +20,7 @@ from __future__ import annotations
 import sys
 
 from ..ingestion.db import STAGING_SCHEMA_LOCK, get_conn
+from ..ingestion.warehouse import copy_to_bigquery
 
 TARGET = "staging.gpu_daily_prices"
 MIN_LISTINGS = 3
@@ -107,11 +108,16 @@ def build() -> int:
 
 
 def main() -> None:
-    if len(sys.argv) != 2 or sys.argv[1] != "build":
-        print("usage: python -m src.transformation.gpu_daily_prices build")
+    args = sys.argv[1:]
+    if args not in (["build"], ["build", "--gcs"]):
+        print("usage: python -m src.transformation.gpu_daily_prices build [--gcs]")
         sys.exit(1)
     count = build()
     print(f"gpu_daily_prices: built {count} rows -> {TARGET}")
+    if "--gcs" in args:
+        copy_to_bigquery(
+            TARGET, partition_field="snapshot_date", clustering=["chipset", "condition_group"]
+        )
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ import sys
 from ..errors import TooFewRowsError
 from ..ingestion.config import MIN_EXPECTED_ROWS
 from ..ingestion.db import STAGING_SCHEMA_LOCK, get_conn
+from ..ingestion.warehouse import copy_to_bigquery
+from .model_releases import TARGET as MODEL_RELEASES
 from .model_releases import build as build_model_releases
 
 TARGET = "staging.gpu_deals"
@@ -207,6 +209,7 @@ def main() -> None:
         default=MIN_EXPECTED_ROWS,
         help=f"fail and roll back if fewer rows are loaded (default {MIN_EXPECTED_ROWS}; 0 disables)",
     )
+    b.add_argument("--gcs", action="store_true", help="also copy the tables to BigQuery")
     args = parser.parse_args()
     min_rows = args.min_rows if args.min_rows > 0 else None
     if args.date is None:
@@ -215,6 +218,11 @@ def main() -> None:
     else:
         count = build(args.date, min_rows)
         print(f"gpu_deals: built {count} rows for {args.date} -> {TARGET}")
+    if args.gcs:
+        # build() rebuilt the release calendar too; copy it so the
+        # model_release_id references in BigQuery resolve.
+        copy_to_bigquery(MODEL_RELEASES)
+        copy_to_bigquery(TARGET, partition_field="scraped_at", clustering=["chipset", "condition"])
 
 
 if __name__ == "__main__":

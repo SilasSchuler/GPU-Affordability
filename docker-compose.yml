@@ -168,6 +168,11 @@ services:
       ENV_NETWORK: gpu-development
       ENV_MINIO_ADMIN: ${MINIO_ADMIN}
       ENV_MINIO_SECRET: ${MINIO_SECRET}
+      # Cloud targets for flows run with gcs = true (the default).
+      ENV_GCS_BUCKET: ${GCS_BUCKET:-}
+      ENV_BQ_DATASET: ${BQ_DATASET:-gpu_analytics}
+      # Kestra reads SECRET_* variables as base64-encoded secrets: secret('GCP_KEY').
+      SECRET_GCP_KEY: ${GCP_KEY_BASE64:-}
     volumes:
       - kestra_files:/app/storage
       - ./containers/kestra/application.yaml:/etc/kestra/application.yaml:ro

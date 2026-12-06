@@ -15,6 +15,11 @@ inputs:
     required: false
     description: Snapshot date to score. Empty means the schedule date, or today for a manual run.
 
+  - id: gcs
+    type: BOOL
+    defaults: true
+    description: Write raw files to the GCS bucket and tables to BigQuery (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
+
 variables:
   date: "{{ inputs.date ?? ((trigger.date ?? execution.startDate) | date('yyyy-MM-dd')) }}"
 
@@ -39,6 +44,9 @@ pluginDefaults:
         POSTGRES_PASSWORD: "{{ envs.password }}"
         MLFLOW_TRACKING_URI: http://mlflow:5001
         GIT_PYTHON_REFRESH: quiet
+        GCS_BUCKET: "{{ envs.gcs_bucket }}"
+        BQ_DATASET: "{{ envs.bq_dataset }}"
+        GCP_KEY_JSON: "{{ inputs.gcs ? secret('GCP_KEY') : '' }}"
 
 # Kestra starts the container in its own task folder, so --directory points uv at the project in /app.
 # A day without deals (upstream gap) makes `score` fail, so no stale ranking is written for it.
@@ -50,7 +58,7 @@ tasks:
       interval: PT5M
       maxAttempt: 2
     commands:
-      - uv run --directory /app --no-sync python -m src.transformation.gpu_daily_prices build
+      - "uv run --directory /app --no-sync python -m src.transformation.gpu_daily_prices build{{ inputs.gcs ? ' --gcs' : '' }}"
 
   - id: score
     type: io.kestra.plugin.scripts.shell.Commands
@@ -59,7 +67,7 @@ tasks:
       interval: PT5M
       maxAttempt: 2
     commands:
-      - "uv run --directory /app --no-sync python -m src.training.predict --date {{ render(vars.date) }}"
+      - "uv run --directory /app --no-sync python -m src.training.predict --date {{ render(vars.date) }}{{ inputs.gcs ? ' --gcs' : '' }}"
 
 triggers:
   - id: daily_0700

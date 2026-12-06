@@ -33,6 +33,11 @@ inputs:
     defaults: false
     description: Reload dates already in raw.gpu_deals during a timespan or backfill. A single-day run always reloads its date.
 
+  - id: gcs
+    type: BOOL
+    defaults: true
+    description: Write raw files to the GCS bucket and tables to BigQuery (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
+
 variables:
   date: "{{ inputs.date ?? ((trigger.date ?? execution.startDate) | date('yyyy-MM-dd')) }}"
   mode: "{{ inputs.backfill ? 'backfill' : ((inputs.end_date ?? '') == '' ? 'daily' : 'range') }}"
@@ -59,9 +64,12 @@ pluginDefaults:
         MINIO_ENDPOINT: http://objectstorage:9000
         MINIO_ADMIN: "{{ envs.minio_admin }}"
         MINIO_SECRET: "{{ envs.minio_secret }}"
+        GCS_BUCKET: "{{ envs.gcs_bucket }}"
+        BQ_DATASET: "{{ envs.bq_dataset }}"
+        GCP_KEY_JSON: "{{ inputs.gcs ? secret('GCP_KEY') : '' }}"
 
 # Kestra starts the container in its own task folder, so --directory points uv at the project in /app.
-# `backfill` skips dates already in raw.gpu_deals, so a retry resumes where the failed attempt stopped.
+# `backfill` skips dates already in raw.gpu_deals and the target bucket, so a retry resumes where the failed attempt stopped.
 # With `force` on, a retry starts over and reloads every date in the span.
 tasks:
   - id: run_mode
@@ -76,14 +84,12 @@ tasks:
             interval: PT5M
             maxAttempt: 2
           commands:
-            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals daily --date {{ render(vars.date) }}"
+            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals daily --date {{ render(vars.date) }}{{ inputs.gcs ? ' --gcs' : '' }}"
 
         # `daily` exits 0 on an upstream gap; this task then fails, so the transform never runs on a missing day.
-        # A retry can't change the row count which is why no retries for this step
+        # A retry can't change the row count, so this step has no retry block.
         - id: verify_snapshot
           type: io.kestra.plugin.scripts.shell.Commands
-          retry:
-            type: constant
           commands:
             - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals verify --date {{ render(vars.date) }}"
 
@@ -94,7 +100,7 @@ tasks:
             interval: PT5M
             maxAttempt: 2
           commands:
-            - "uv run --directory /app --no-sync python -m src.transformation.gpu_deals build --date {{ render(vars.date) }}"
+            - "uv run --directory /app --no-sync python -m src.transformation.gpu_deals build --date {{ render(vars.date) }}{{ inputs.gcs ? ' --gcs' : '' }}"
 
       # A span or full backfill skips upstream gaps instead of failing, so there is no per-day verify.
       # The full rebuild's --min-rows check guards staging instead.
@@ -106,7 +112,7 @@ tasks:
             interval: PT5M
             maxAttempt: 2
           commands:
-            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals backfill --start {{ render(vars.date) }} --end {{ inputs.end_date }}{{ inputs.force ? ' --force' : '' }}"
+            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals backfill --start {{ render(vars.date) }} --end {{ inputs.end_date }}{{ inputs.force ? ' --force' : '' }}{{ inputs.gcs ? ' --gcs' : '' }}"
 
         - id: transform_range
           type: io.kestra.plugin.scripts.shell.Commands
@@ -116,7 +122,7 @@ tasks:
             interval: PT5M
             maxAttempt: 3
           commands:
-            - uv run --directory /app --no-sync python -m src.transformation.gpu_deals build
+            - "uv run --directory /app --no-sync python -m src.transformation.gpu_deals build{{ inputs.gcs ? ' --gcs' : '' }}"
 
       backfill:
         - id: load_history
@@ -126,7 +132,7 @@ tasks:
             interval: PT5M
             maxAttempt: 2
           commands:
-            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals backfill{{ inputs.force ? ' --force' : '' }}"
+            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals backfill{{ inputs.force ? ' --force' : '' }}{{ inputs.gcs ? ' --gcs' : '' }}"
 
         - id: transform_history
           type: io.kestra.plugin.scripts.shell.Commands
@@ -136,7 +142,7 @@ tasks:
             interval: PT5M
             maxAttempt: 2
           commands:
-            - uv run --directory /app --no-sync python -m src.transformation.gpu_deals build
+            - "uv run --directory /app --no-sync python -m src.transformation.gpu_deals build{{ inputs.gcs ? ' --gcs' : '' }}"
 
 triggers:
   - id: daily_0600

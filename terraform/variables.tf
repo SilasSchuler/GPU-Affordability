@@ -31,3 +31,9 @@ variable "labels" {
     project = "gpu-affordability"
   }
 }
+
+variable "pipeline_account_id" {
+  description = "Account ID of the pipeline service account (6 to 30 lowercase letters, digits and hyphens)."
+  type        = string
+  default     = "gpu-pipeline"
+}
