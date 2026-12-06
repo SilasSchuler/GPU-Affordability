@@ -51,7 +51,7 @@ Changed decisions vs. the [v0.1 pitch](images/architecture_v0.1.png):
 
 ## Setup
 
-Prerequisites: Docker with Compose, `uv`, and free ports `5432`, `5001`, `8081`, `8085` and `9000`. Git ignores `.env`; keep it out of commits.
+Prerequisites: Docker with Compose, `uv`, and free ports `5432`, `5001`, `8081`, `8085` and `9000`. Git ignores `.env`; keep it out of commits. The cloud resources also need Terraform; see [Cloud infrastructure (Terraform)](#cloud-infrastructure-terraform).
 
 ```bash
 uv sync
@@ -63,6 +63,44 @@ docker compose up -d     # postgres, object storage, mlflow, pgadmin, kestra
 ```
 
 Postgres runs `containers/postgres/init-db.sql` only when it first creates the volume. To reset a broken environment, run `docker compose down -v` (this deletes all local data), then `docker compose up -d`.
+
+## Cloud infrastructure (Terraform)
+
+[`terraform/`](terraform/) creates the GCP resources for the cloud phase. Both start empty; the pipelines fill them.
+
+| File | Resources |
+|---|---|
+| `main.tf` | Bucket `<bucket_name>` (raw source files, replaces MinIO `raw`), BigQuery dataset `gpu_analytics` |
+| `variables.tf` | Inputs `project_id`, `bucket_name`, `dataset_id`, `location`, `labels` |
+
+Install the Terraform CLI (>= 1.11.4) with the [official instructions](https://developer.hashicorp.com/terraform/install), e.g. `winget install Hashicorp.Terraform` or `brew install hashicorp/tap/terraform`. 
+
+In the GCP project under APIs and Services enable the following:
+- Cloud Storage
+- BigQuery
+- Cloud Resource Manager 
+- Identity and Access Management (IAM) API
+
+Additionally, create service account with these roles:
+- Storage Admin (Might be lowered once everything works)
+- BigQuery Admin
+- Keep its JSON key outside the repository and use it for the first command in the following shell.
+
+```
+#Linux
+export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/deng/keys/terraform-gpu.json"  
+
+# PowerShell
+$env:GOOGLE_APPLICATION_CREDENTIALS = "AbsolutePath/terraform-gpu.json"
+
+cd terraform
+cp terraform.tfvars.example terraform.tfvars   # fill in project_id and a globally unique bucket_name
+terraform init
+terraform plan                                 # fresh project: 2 to add
+terraform apply
+```
+
+The state (`terraform.tfstate`) and `terraform.tfvars` stay local, never in git. `.terraform.lock.hcl` pins the provider version. `terraform destroy` removes both resources; the bucket must be empty first (`force_destroy = false`).
 
 ## Running the pipelines
 
@@ -243,7 +281,7 @@ uv run python -c "from src.ingestion.storage import get_client; print(sorted(b['
 - The upstream archive has no files from 2026-10-22 to 2026-11-19. Days right after such a gap are scored without 7/14/30-day price history (`features_complete = false`), so their advice is weaker. GPU types with fewer than 45 observed days aren't scored at all.
 - eBay medians are noisy for rare GPUs; series with fewer than 45 observed days are left out of training.
 - MLflow gives clients direct MinIO links when they download models. From the host, `objectstorage:9000` doesn't resolve, so set `MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD=false` (in `.env-example`) to download through the MLflow server instead.
-- The Compose setup targets local development. Cloud infrastructure, Terraform and secret management are W14 work.
+- The Compose setup targets local development. `terraform/` provisions the cloud bucket and dataset, but the pipelines still write to MinIO and Postgres; cloud ingestion and secret management are W14 work.
 
 ## Servers
 

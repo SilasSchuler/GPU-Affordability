@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars and replace the placeholders. Terraform loads
+# terraform.tfvars automatically; Git ignores it. Never put the JSON key here.
+project_id  = "YOUR_PROJECT_ID"
+bucket_name = "YOUR_PROJECT_ID-gpu-raw"
+dataset_id  = "gpu_analytics"
+location    = "EU"
