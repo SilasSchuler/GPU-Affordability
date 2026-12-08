@@ -10,7 +10,7 @@ inputs:
   - id: gcs
     type: BOOL
     defaults: true
-    description: Write raw files to the GCS bucket and tables to BigQuery (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
+    description: Use GCS and BigQuery instead of MinIO and Postgres; with it on, no step touches Postgres (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
 
 concurrency:
   limit: 1

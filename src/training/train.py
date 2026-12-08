@@ -1,7 +1,7 @@
 """Train, compare and register the Buy/Wait model.
 
 Steps:
-1. build features + labels from staging.gpu_daily_prices
+1. build features + labels from staging.gpu_daily_prices (BigQuery with --gcs)
 2. time-based split: train | gap | validation | gap | test
    (the gaps are as long as the label horizon, so no label leaks across splits)
 3. fit every candidate on train, tune its decision threshold on validation
@@ -14,7 +14,7 @@ Steps:
 Usage:
     uv run python -m src.training.train            # logs to MLflow
     uv run python -m src.training.train --no-mlflow
-    uv run python -m src.training.train --gcs      # also writes the report to GCS
+    uv run python -m src.training.train --gcs      # reads BigQuery, writes the report to GCS
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from .features import (
     build_features,
 )
 from ..ingestion.storage import get_store
+from ..warehouse import Warehouse, get_warehouse
 from .models import Candidate, candidates
 
 EXPERIMENT = "gpu-buy-wait"
@@ -105,8 +106,8 @@ def _xy(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------- main
-def run(use_mlflow: bool = True) -> dict:
-    feats = build_features()
+def run(wh: Warehouse, use_mlflow: bool = True) -> dict:
+    feats = build_features(wh=wh)
     labelled = feats[feats[LABEL].notna()].copy()
     train, val, test = time_split(labelled)
     data_info = {
@@ -246,10 +247,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--no-mlflow", action="store_true", help="skip MLflow logging/registry")
     p.add_argument("--gcs", action="store_true",
-                   help="also write summary.json and model_comparison.csv to the GCS bucket")
+                   help="read features from BigQuery and write summary.json and "
+                        "model_comparison.csv to the GCS bucket")
     args = p.parse_args()
-    store = get_store(gcs=True) if args.gcs else None  # fail before training, not after
-    summary = run(use_mlflow=not args.no_mlflow)
+    # Both built before training, so a missing setting fails fast, not after the fit.
+    wh = get_warehouse(gcs=args.gcs)
+    store = get_store(gcs=True) if args.gcs else None
+    summary = run(wh, use_mlflow=not args.no_mlflow)
     if store:
         prefix = f"training/date={date.today().isoformat()}"
         store.upload_bytes(f"{prefix}/summary.json",

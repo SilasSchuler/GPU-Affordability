@@ -31,6 +31,10 @@ class RawStore(ABC):
         """Write `data` to `key`. Overwriting is intentional: reruns stay idempotent."""
 
     @abstractmethod
+    def read_bytes(self, key: str) -> bytes:
+        """Content of `key`."""
+
+    @abstractmethod
     def keys(self, prefix: str) -> set[str]:
         """All object keys under `prefix`."""
 
@@ -92,6 +96,9 @@ class MinioStore(RawStore):
     def upload_bytes(self, key: str, data: bytes) -> None:
         self._connect().put_object(Bucket=self.bucket, Key=key, Body=data)
 
+    def read_bytes(self, key: str) -> bytes:
+        return self._connect().get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
     def keys(self, prefix: str) -> set[str]:
         pages = self._connect().get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix=prefix
@@ -123,6 +130,9 @@ class GcsStore(RawStore):
 
     def upload_bytes(self, key: str, data: bytes) -> None:
         self._bucket.blob(key).upload_from_string(data)
+
+    def read_bytes(self, key: str) -> bytes:
+        return self._bucket.blob(key).download_as_bytes()
 
     def keys(self, prefix: str) -> set[str]:
         return {blob.name for blob in self._bucket.list_blobs(prefix=prefix)}
