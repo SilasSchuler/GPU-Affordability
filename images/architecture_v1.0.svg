@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 640" width="1400" height="640" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328">
+  <title>GPU Affordability architecture v1.0</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="arrow-tf" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7b42bc"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1400" height="640" fill="#ffffff"/>
+  <text x="20" y="34" font-size="20" font-weight="600">GPU Affordability: architecture v1.0</text>
+
+  <!-- Terraform -->
+  <rect x="460" y="52" width="920" height="34" rx="6" fill="#f3ecfb" stroke="#7b42bc"/>
+  <text x="920" y="74" text-anchor="middle"><tspan font-weight="600">Terraform</tspan> provisions the GCS bucket, the BigQuery dataset and the gpu-pipeline service account (IAM)</text>
+  <line x1="575" y1="86" x2="575" y2="148" stroke="#7b42bc" stroke-dasharray="5 4" marker-end="url(#arrow-tf)"/>
+  <line x1="1055" y1="86" x2="1055" y2="108" stroke="#7b42bc" stroke-dasharray="5 4" marker-end="url(#arrow-tf)"/>
+
+  <!-- Sources -->
+  <text x="20" y="132" font-weight="600" fill="#57606a">SOURCES</text>
+  <rect x="20" y="150" width="170" height="80" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="105" y="184" text-anchor="middle" font-weight="600">GPU deals</text>
+  <text x="105" y="204" text-anchor="middle">GitHub, daily JSON</text>
+  <rect x="20" y="270" width="170" height="80" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="105" y="304" text-anchor="middle" font-weight="600">Epoch AI models</text>
+  <text x="105" y="324" text-anchor="middle">CSV download (CC-BY)</text>
+
+  <!-- Local docker stack -->
+  <rect x="220" y="110" width="220" height="410" rx="8" fill="#fff8ec" stroke="#d4a72c" stroke-dasharray="6 4"/>
+  <text x="330" y="132" text-anchor="middle" font-weight="600" fill="#9a6700">LOCAL DOCKER STACK</text>
+  <rect x="240" y="150" width="180" height="220" rx="6" fill="#ffffff" stroke="#d4a72c"/>
+  <text x="330" y="180" text-anchor="middle" font-weight="600">Kestra</text>
+  <text x="330" y="204" text-anchor="middle">5 scheduled flows</text>
+  <text x="330" y="224" text-anchor="middle">retries, queueing,</text>
+  <text x="330" y="242" text-anchor="middle">backfill inputs</text>
+  <text x="330" y="276" text-anchor="middle">starts each step as a</text>
+  <text x="330" y="294" text-anchor="middle">gpu-ingestion container</text>
+  <text x="330" y="328" text-anchor="middle" fill="#57606a">ingest, transform,</text>
+  <text x="330" y="346" text-anchor="middle" fill="#57606a">train, predict</text>
+  <rect x="240" y="420" width="180" height="84" rx="6" fill="#ffffff" stroke="#d4a72c"/>
+  <text x="330" y="448" text-anchor="middle" font-weight="600">MLflow</text>
+  <text x="330" y="468" text-anchor="middle">registry: gpu-buy-wait</text>
+  <text x="330" y="488" text-anchor="middle">alias champion</text>
+
+  <!-- Source arrows -->
+  <line x1="190" y1="190" x2="238" y2="190" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="190" y1="310" x2="238" y2="310" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- GCS -->
+  <rect x="460" y="150" width="230" height="220" rx="6" fill="#eaf3fd" stroke="#0969da"/>
+  <text x="575" y="176" text-anchor="middle" font-weight="600">GCS bucket (data lake)</text>
+  <text x="475" y="206" font-weight="600">Untouched source files</text>
+  <text x="475" y="224" font-size="12" fill="#57606a">gpu-deals/date=…/GPU-….json</text>
+  <text x="475" y="241" font-size="12" fill="#57606a">epoch-ai/load_date=…/….csv</text>
+  <text x="475" y="274" font-weight="600">NDJSON copies, 1 file/day</text>
+  <text x="475" y="292" font-size="12" fill="#57606a">ndjson/gpu-deals/</text>
+  <text x="475" y="309" font-size="12" fill="#57606a">  snapshot_date=…/data.ndjson</text>
+  <text x="475" y="326" font-size="12" fill="#57606a">ndjson/epoch-ai/</text>
+  <text x="475" y="343" font-size="12" fill="#57606a">  load_date=…/data.ndjson</text>
+  <line x1="420" y1="260" x2="458" y2="260" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="440" y="252" text-anchor="middle" font-size="11" fill="#57606a">upload</text>
+
+  <!-- BigQuery dataset -->
+  <rect x="730" y="110" width="650" height="290" rx="8" fill="#f6f8fa" stroke="#0969da"/>
+  <text x="1055" y="132" text-anchor="middle" font-weight="600" fill="#0969da">BIGQUERY DATASET gpu_analytics</text>
+
+  <!-- raw column -->
+  <text x="840" y="146" text-anchor="middle" font-size="11" fill="#57606a">raw</text>
+  <rect x="750" y="150" width="180" height="60" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="840" y="175" text-anchor="middle" font-weight="600">raw_epoch_models</text>
+  <text x="840" y="194" text-anchor="middle" font-size="12" fill="#57606a">external table</text>
+  <rect x="750" y="230" width="180" height="60" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="840" y="255" text-anchor="middle" font-weight="600">raw_gpu_deals</text>
+  <text x="840" y="274" text-anchor="middle" font-size="12" fill="#57606a">external table</text>
+  <rect x="750" y="310" width="180" height="60" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="840" y="335" text-anchor="middle" font-weight="600">raw_ingestion_log</text>
+  <text x="840" y="354" text-anchor="middle" font-size="12" fill="#57606a">raw_source_versions</text>
+
+  <line x1="690" y1="180" x2="748" y2="180" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="690" y1="260" x2="748" y2="260" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="719" y="222" text-anchor="middle" font-size="11" fill="#57606a">read</text>
+  <text x="719" y="236" text-anchor="middle" font-size="11" fill="#57606a">in place</text>
+
+  <!-- staging column -->
+  <text x="1060" y="146" text-anchor="middle" font-size="11" fill="#57606a">staging (curated)</text>
+  <rect x="960" y="150" width="200" height="60" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+  <text x="1060" y="175" text-anchor="middle" font-weight="600">staging_model_releases</text>
+  <text x="1060" y="194" text-anchor="middle" font-size="12" fill="#1a7f37">DIMENSION</text>
+  <rect x="960" y="230" width="200" height="60" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+  <text x="1060" y="255" text-anchor="middle" font-weight="600">staging_gpu_deals</text>
+  <text x="1060" y="274" text-anchor="middle" font-size="12" fill="#1a7f37">FACT, 1 row / listing / day</text>
+  <rect x="960" y="310" width="200" height="60" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+  <text x="1060" y="335" text-anchor="middle" font-weight="600">staging_gpu_daily_prices</text>
+  <text x="1060" y="354" text-anchor="middle" font-size="12" fill="#1a7f37">AGGREGATE FACT</text>
+
+  <line x1="930" y1="180" x2="958" y2="180" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="930" y1="260" x2="958" y2="260" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="1060" y1="210" x2="1060" y2="228" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="1068" y="223" font-size="11" fill="#57606a">release lookup</text>
+  <line x1="1060" y1="290" x2="1060" y2="308" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="1068" y="303" font-size="11" fill="#57606a">median per GPU type</text>
+
+  <!-- mart -->
+  <text x="1275" y="296" text-anchor="middle" font-size="11" fill="#57606a">mart (product)</text>
+  <rect x="1190" y="310" width="170" height="60" rx="6" fill="#dafbe1" stroke="#1a7f37" stroke-width="2"/>
+  <text x="1275" y="335" text-anchor="middle" font-weight="600">mart_gpu_buy_wait</text>
+  <text x="1275" y="354" text-anchor="middle" font-size="12">Buy Now / Wait</text>
+  <line x1="1160" y1="340" x2="1188" y2="340" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- ML loop -->
+  <polyline points="1040,370 1040,460 422,460" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="730" y="453" text-anchor="middle" font-size="12" fill="#57606a">train weekly: features from staging_gpu_daily_prices + staging_model_releases</text>
+  <polyline points="420,486 1275,486 1275,372" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="730" y="502" text-anchor="middle" font-size="12" fill="#57606a">predict daily with the champion model, replaces one day's partition</text>
+
+  <!-- Local dev path -->
+  <rect x="20" y="540" width="1360" height="56" rx="6" fill="#ffffff" stroke="#8c959f" stroke-dasharray="6 4"/>
+  <text x="36" y="563" font-weight="600">Without --gcs (development and tests):</text>
+  <text x="36" y="583">the same code writes MinIO bucket 'raw' instead of GCS, and Postgres schemas raw / staging / mart instead of BigQuery. Production runs use --gcs (the Kestra default).</text>
+
+  <text x="20" y="625" font-size="12" fill="#57606a">Solid arrows: data flow. Dashed purple: provisioned by Terraform. MLflow stores model artifacts in the local MinIO bucket 'artifacts'.</text>
+</svg>

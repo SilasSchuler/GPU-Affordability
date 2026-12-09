@@ -5,12 +5,14 @@ features as training, scores one snapshot date and writes one row per GPU
 type with the advice, the Wait score and today's price.
 
 Grain: one row per (chipset, condition_group, snapshot_date).
-Rerunnable: DELETE + INSERT for the scored date, in one transaction.
+Rerunnable: replaces the scored date's rows in one step (Postgres DELETE +
+INSERT in one transaction; BigQuery a WRITE_TRUNCATE load into the day's
+partition). With --gcs, features come from and the ranking goes to BigQuery.
 
 Usage:
     uv run python -m src.training.predict                    # latest date
     uv run python -m src.training.predict --date 2026-11-18
-    uv run python -m src.training.predict --gcs              # also copy to BigQuery
+    uv run python -m src.training.predict --gcs              # read and write BigQuery
 """
 
 from __future__ import annotations
@@ -18,14 +20,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 
 import numpy as np
 import pandas as pd
-from psycopg2.extras import execute_values
 
-from ..ingestion.db import get_conn
-from ..ingestion.warehouse import copy_to_bigquery
+from ..warehouse import Warehouse, get_warehouse
 from .features import NUMERIC_FEATURES, build_features
 from .train import REGISTERED_MODEL
 
@@ -35,36 +35,6 @@ os.environ.setdefault("MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD", "false")
 
 TARGET = "mart.gpu_buy_wait"
 ALIAS = "champion"
-
-DDL = f"""
-CREATE SCHEMA IF NOT EXISTS mart;
-
-CREATE TABLE IF NOT EXISTS {TARGET} (
-    chipset          TEXT        NOT NULL,
-    condition_group  TEXT        NOT NULL,
-    snapshot_date    DATE        NOT NULL,
-    advice           TEXT        NOT NULL CHECK (advice IN ('Buy Now', 'Wait')),
-    wait_score       NUMERIC(8, 4) NOT NULL,
-    rank_in_day      INTEGER     NOT NULL,
-    median_price     NUMERIC(10, 2) NOT NULL,
-    price_change_7d  NUMERIC(8, 4),
-    vram_gb          NUMERIC(6, 2),
-    price_per_gb     NUMERIC(10, 2),
-    features_complete BOOLEAN    NOT NULL,
-    model_name       TEXT        NOT NULL,
-    model_version    INTEGER     NOT NULL,
-    scored_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (chipset, condition_group, snapshot_date)
-);
-"""
-
-INSERT_SQL = f"""
-INSERT INTO {TARGET} (
-    chipset, condition_group, snapshot_date, advice, wait_score, rank_in_day,
-    median_price, price_change_7d, vram_gb, price_per_gb, features_complete,
-    model_name, model_version
-) VALUES %s
-"""
 
 
 def load_champion():
@@ -86,14 +56,19 @@ def score(model, kind: str, X: pd.DataFrame) -> np.ndarray:
     return -model.predict(X)
 
 
-def run(day: date | None = None) -> int:
+def _rounded(v, digits: int) -> float | None:
+    """Round like the Postgres NUMERIC(p, digits) column, so both backends store the same value."""
+    return None if pd.isna(v) else round(float(v), digits)
+
+
+def run(wh: Warehouse, day: date | None = None) -> int:
     model, tags, version = load_champion()
     features = tags.get("features", "").split(",")
     if features != NUMERIC_FEATURES:
         raise RuntimeError("champion was trained on a different feature list — retrain first")
     threshold = float(tags["threshold"])
 
-    feats = build_features()
+    feats = build_features(wh=wh)
     day = day or feats["snapshot_date"].max().date()
     today = feats[feats["snapshot_date"] == pd.Timestamp(day)].copy()
     if today.empty:
@@ -107,27 +82,28 @@ def run(day: date | None = None) -> int:
     # rank 1 = strongest "Buy Now" signal of the day
     today["rank_in_day"] = today["wait_score"].rank(method="first").astype(int)
 
-    def num(v):
-        return None if pd.isna(v) else float(v)
-
+    scored_at = datetime.now(UTC)
     rows = [
-        (r.chipset, r.condition_group, day, r.advice, round(float(r.wait_score), 4),
-         int(r.rank_in_day), round(float(r.price_now), 2), num(r.ret_7d),
-         num(r.vram_gb), num(r.price_per_gb), bool(r.features_complete), tags.get("model_name", "?"), version)
+        {
+            "chipset": r.chipset,
+            "condition_group": r.condition_group,
+            "snapshot_date": day,
+            "advice": r.advice,
+            "wait_score": _rounded(r.wait_score, 4),
+            "rank_in_day": int(r.rank_in_day),
+            "median_price": _rounded(r.price_now, 2),
+            "price_change_7d": _rounded(r.ret_7d, 4),
+            "vram_gb": _rounded(r.vram_gb, 2),
+            "price_per_gb": _rounded(r.price_per_gb, 2),
+            "features_complete": bool(r.features_complete),
+            "model_name": tags.get("model_name", "?"),
+            "model_version": version,
+            "scored_at": scored_at,
+        }
         for r in today.itertuples()
     ]
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(DDL)
-            cur.execute(f"DELETE FROM {TARGET} WHERE snapshot_date = %s", (day,))
-            execute_values(cur, INSERT_SQL, rows)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    wh.ensure("gpu_buy_wait_ddl")
+    wh.replace_day(TARGET, day, rows)
 
     n_wait = int((today["advice"] == "Wait").sum())
     n_incomplete = int((~today["features_complete"]).sum())
@@ -143,11 +119,10 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--date", type=date.fromisoformat, default=None,
                    help="snapshot date to score (default: latest in staging.gpu_daily_prices)")
-    p.add_argument("--gcs", action="store_true", help=f"also copy {TARGET} to BigQuery")
+    p.add_argument("--gcs", action="store_true",
+                   help=f"read features from and write {TARGET} to BigQuery instead of Postgres")
     args = p.parse_args()
-    run(args.date)
-    if args.gcs:
-        copy_to_bigquery(TARGET, partition_field="snapshot_date", clustering=["chipset"])
+    run(get_warehouse(gcs=args.gcs), args.date)
 
 
 if __name__ == "__main__":

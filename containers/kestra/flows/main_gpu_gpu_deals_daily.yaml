@@ -31,12 +31,12 @@ inputs:
   - id: force
     type: BOOL
     defaults: false
-    description: Reload dates already in raw.gpu_deals during a timespan or backfill. A single-day run always reloads its date.
+    description: Reload dates already in the target bucket during a timespan or backfill. A single-day run always reloads its date.
 
   - id: gcs
     type: BOOL
     defaults: true
-    description: Write raw files to the GCS bucket and tables to BigQuery (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
+    description: Use GCS and BigQuery instead of MinIO and Postgres; with it on, no step touches Postgres (needs GCS_BUCKET and GCP_KEY_BASE64 in .env). Off = local MinIO and Postgres only.
 
 variables:
   date: "{{ inputs.date ?? ((trigger.date ?? execution.startDate) | date('yyyy-MM-dd')) }}"
@@ -69,7 +69,7 @@ pluginDefaults:
         GCP_KEY_JSON: "{{ inputs.gcs ? secret('GCP_KEY') : '' }}"
 
 # Kestra starts the container in its own task folder, so --directory points uv at the project in /app.
-# `backfill` skips dates already in raw.gpu_deals and the target bucket, so a retry resumes where the failed attempt stopped.
+# `backfill` skips dates already in the target bucket (MinIO or GCS), so a retry resumes where the failed attempt stopped.
 # With `force` on, a retry starts over and reloads every date in the span.
 tasks:
   - id: run_mode
@@ -91,7 +91,7 @@ tasks:
         - id: verify_snapshot
           type: io.kestra.plugin.scripts.shell.Commands
           commands:
-            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals verify --date {{ render(vars.date) }}"
+            - "uv run --directory /app --no-sync python -m src.ingestion.gpu_deals verify --date {{ render(vars.date) }}{{ inputs.gcs ? ' --gcs' : '' }}"
 
         - id: transform_snapshot
           type: io.kestra.plugin.scripts.shell.Commands

@@ -1,7 +1,8 @@
 """Feature + label building for the Buy/Wait model.
 
 Input: staging.gpu_daily_prices (one row per chipset, condition, day) and
-staging.model_releases. Output: a pandas frame with one row per
+staging.model_releases, read through a Warehouse (Postgres, or BigQuery with
+--gcs). Output: a pandas frame with one row per
 (chipset, condition_group, snapshot_date), past-only features and the label.
 
 Label ("Wait" = 1): the typical price ~14 days later (median of the daily
@@ -18,7 +19,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..ingestion.db import get_conn
+from ..warehouse import Warehouse
 
 HORIZON_DAYS = 14
 DROP_THRESHOLD = 0.05
@@ -52,38 +53,20 @@ TARGET_RETURN = "future_return"
 KEYS = ["chipset", "condition_group", "snapshot_date"]
 
 
-def _query(sql: str) -> pd.DataFrame:
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(sql)
-            cols = [c.name for c in cur.description]
-            rows = cur.fetchall()
-    finally:
-        conn.close()
-    return pd.DataFrame(rows, columns=cols)
-
-
-def load_daily_prices() -> pd.DataFrame:
-    df = _query(
-        """
-        SELECT chipset, condition_group, snapshot_date, brand, n_listings,
-               median_price, p25_price, min_price, vram_gb,
-               median_price_per_gb, days_since_llm_release
-        FROM staging.gpu_daily_prices
-        """
-    )
+def load_daily_prices(wh: Warehouse) -> pd.DataFrame:
+    df = wh.query("daily_prices")
     if df.empty:
         raise RuntimeError("staging.gpu_daily_prices is empty — run the transformations first")
     num = ["median_price", "p25_price", "min_price", "vram_gb",
            "median_price_per_gb", "days_since_llm_release", "n_listings"]
+    # Postgres and BigQuery both hand NUMERIC over as Decimal objects
     df[num] = df[num].astype(float)
     df["snapshot_date"] = pd.to_datetime(df["snapshot_date"])
     return df
 
 
-def load_release_dates() -> pd.Series:
-    df = _query("SELECT release_date FROM staging.model_releases")
+def load_release_dates(wh: Warehouse) -> pd.Series:
+    df = wh.query("release_dates")
     return pd.to_datetime(df["release_date"]).sort_values().reset_index(drop=True)
 
 
@@ -122,14 +105,17 @@ def _series_features(g: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_features(df: pd.DataFrame | None = None,
-                   releases: pd.Series | None = None) -> pd.DataFrame:
+                   releases: pd.Series | None = None,
+                   wh: Warehouse | None = None) -> pd.DataFrame:
     """Return one row per observed (chipset, condition_group, day).
 
     Rows whose label is not yet known (last ~16 days) keep NaN in LABEL /
-    TARGET_RETURN — they are the rows to score, not to train on.
+    TARGET_RETURN — they are the rows to score, not to train on. Pass `df` and
+    `releases` to build from frames in memory; `wh` is read only for the ones
+    left out.
     """
-    df = load_daily_prices() if df is None else df
-    releases = load_release_dates() if releases is None else releases
+    df = load_daily_prices(wh) if df is None else df
+    releases = load_release_dates(wh) if releases is None else releases
 
     observed_days = df.groupby(["chipset", "condition_group"])["snapshot_date"].transform("count")
     df = df[observed_days >= MIN_OBSERVED_DAYS]

@@ -7,22 +7,25 @@ Modes:
       load one day; today falls back to current-gpu-deals.json, an upstream
       gap is skipped with a warning (exit 0)
   verify [--date YYYY-MM-DD] [--min-rows N]
-      fail if raw.gpu_deals holds fewer than N rows for the day
+      fail if the raw table holds fewer than N rows for the day
   backfill [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--force]
       fetch daily files from the GitHub historical archive for every day
-      missing from Postgres or from the target store (MinIO, or GCS with
-      --gcs); --force reloads days that are already present
+      missing from the target store; a day whose file is stored but whose
+      raw rows are missing is landed from the stored file instead;
+      --force reloads days that are already present
 
-seed, daily and backfill take --gcs to land the raw file in the GCS bucket
-(GCS_BUCKET) instead of local MinIO.
+Every mode takes --gcs to use the cloud instead of the local docker stack.
 
 Every snapshot lands twice:
-  1. MinIO  raw/gpu-deals/date=YYYY-MM-DD/GPU-YYYY-MM-DD.json (untouched bytes),
+  1. the untouched bytes: MinIO raw/gpu-deals/date=YYYY-MM-DD/GPU-YYYY-MM-DD.json,
      or gs://<GCS_BUCKET>/gpu-deals/... with --gcs
-  2. Postgres raw.gpu_deals (one JSONB row per listing)
+  2. one row per listing: Postgres raw.gpu_deals (JSONB), or with --gcs
+     gs://<GCS_BUCKET>/ndjson/gpu-deals/snapshot_date=YYYY-MM-DD/data.ndjson,
+     which BigQuery reads as the external table raw_gpu_deals
 
-Idempotent: each snapshot_date is loaded as DELETE + INSERT in a single
-transaction, so re-running a day never creates duplicates.
+Idempotent: each snapshot_date replaces that day's rows (Postgres DELETE +
+INSERT in one transaction; GCS overwrites the day's NDJSON file), so
+re-running a day never creates duplicates.
 """
 
 from __future__ import annotations
@@ -36,11 +39,11 @@ import logging
 from datetime import date, timedelta
 
 import requests
-from psycopg2.extras import Json, execute_values
 
 from ..errors import TooFewRowsError
 from .config import GPU_DATA_DIR, GPU_REPO_RAW, MIN_EXPECTED_ROWS
-from .db import IngestionRun, ensure_schema, get_conn, set_source_hash
+from ..warehouse import Warehouse, get_warehouse
+from .run_log import IngestionRun
 from .storage import RawStore, get_store
 
 logger = logging.getLogger(__name__)
@@ -61,33 +64,18 @@ def hash_key(day: date) -> str:
     return f"{SOURCE}:{day.isoformat()}"
 
 
-def check_not_stale(day: date, raw_bytes: bytes) -> None:
+def check_not_stale(day: date, raw_bytes: bytes, wh: Warehouse) -> None:
     """Warn if the current-file fallback equals the most recent earlier day.
 
     Only logs. The upstream source sometimes publishes late, so an identical
     file can still be the latest available. The snapshot loads as normal.
     """
     content_hash = hashlib.sha256(raw_bytes).hexdigest()
-    conn = get_conn()
-    try:
-        ensure_schema(conn)
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT source, content_hash FROM raw.source_versions
-                 WHERE source LIKE %s AND source < %s
-                 ORDER BY source DESC LIMIT 1
-                """,
-                (f"{SOURCE}:%", hash_key(day)),
-            )
-            row = cur.fetchone()
-    finally:
-        conn.close()
-    if row and row[1] == content_hash:
+    previous = wh.latest_hash_before(f"{SOURCE}:", hash_key(day))
+    if previous and previous[1] == content_hash:
         logger.warning(
-            "current-gpu-deals.json for %s is identical to %s", day, row[0]
+            "current-gpu-deals.json for %s is identical to %s", day, previous[0]
         )
-
 
 
 def run_checks(records: list[dict]) -> str:
@@ -105,36 +93,32 @@ def run_checks(records: list[dict]) -> str:
     return "; ".join(notes) if notes else "checks ok"
 
 
-def load_snapshot(day: date, raw_bytes: bytes, source_file: str, mode: str, store: RawStore) -> None:
-    """Land one daily snapshot in `store` + Postgres. Raises on hard errors."""
-    store.upload_bytes(minio_key(day), raw_bytes)
-
+def parse_snapshot(raw_bytes: bytes) -> list[dict]:
+    """The listings of one snapshot file. Raises on a file that can't be loaded."""
     records = json.loads(raw_bytes)  # hard fail if unparseable
     if not isinstance(records, list):
         raise ValueError(f"expected JSON array, got {type(records).__name__}")
     if not records:
         raise ValueError("snapshot contains zero rows")
+    return records
 
-    conn = get_conn()
-    try:
-        ensure_schema(conn)
-        with IngestionRun(conn, SOURCE, mode, snapshot_date=day) as run:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM raw.gpu_deals WHERE snapshot_date = %s", (day,)
-                )
-                execute_values(
-                    cur,
-                    "INSERT INTO raw.gpu_deals (snapshot_date, source_file, payload) VALUES %s",
-                    [(day, source_file, Json(r)) for r in records],
-                    page_size=1000,
-                )
-            conn.commit()
-            run.rows_loaded = len(records)
-            run.message = run_checks(records)
-        set_source_hash(conn, hash_key(day), hashlib.sha256(raw_bytes).hexdigest())
-    finally:
-        conn.close()
+
+def land_snapshot(day: date, raw_bytes: bytes, source_file: str, mode: str, wh: Warehouse) -> None:
+    """Write one snapshot's listings as raw rows and record its hash."""
+    records = parse_snapshot(raw_bytes)
+    with IngestionRun(wh, SOURCE, mode, snapshot_date=day) as run:
+        wh.land_raw(SOURCE, day, source_file, records)
+        run.rows_loaded = len(records)
+        run.message = run_checks(records)
+    wh.set_source_hash(hash_key(day), hashlib.sha256(raw_bytes).hexdigest())
+
+
+def load_snapshot(
+    day: date, raw_bytes: bytes, source_file: str, mode: str, store: RawStore, wh: Warehouse
+) -> None:
+    """Land one daily snapshot in `store` and the raw table. Raises on hard errors."""
+    store.upload_bytes(minio_key(day), raw_bytes)
+    land_snapshot(day, raw_bytes, source_file, mode, wh)
 
 
 def stored_dates(store: RawStore) -> set[date]:
@@ -146,27 +130,16 @@ def stored_dates(store: RawStore) -> set[date]:
     }
 
 
-def already_loaded(conn) -> set[date]:
-    with conn.cursor() as cur:
-        cur.execute("SELECT DISTINCT snapshot_date FROM raw.gpu_deals")
-        return {r[0] for r in cur.fetchall()}
+def stored_without_rows(start: date, end: date, stored: set[date], landed: set[date]) -> list[date]:
+    """Days in [start, end] whose raw file is stored but whose raw rows are missing."""
+    return sorted(d for d in stored - landed if start <= d <= end)
 
 
-def count_snapshot_rows(conn, day: date) -> int:
-    with conn.cursor() as cur:
-        cur.execute("SELECT count(*) FROM raw.gpu_deals WHERE snapshot_date = %s", (day,))
-        return cur.fetchone()[0]
-
-
-def verify_snapshot(day: date, min_rows: int = MIN_EXPECTED_ROWS) -> int:
+def verify_snapshot(day: date, wh: Warehouse, min_rows: int = MIN_EXPECTED_ROWS) -> int:
     """Fail loudly if the day's snapshot is missing or suspiciously small."""
-    conn = get_conn()
-    try:
-        count = count_snapshot_rows(conn, day)
-    finally:
-        conn.close()
+    count = wh.raw_row_count(SOURCE, day)
     if count < min_rows:
-        raise TooFewRowsError("verify raw.gpu_deals", count, min_rows, day)
+        raise TooFewRowsError("verify raw gpu_deals", count, min_rows, day)
     print(f"verified {day}: {count} rows")
     return count
 
@@ -199,7 +172,7 @@ def fetch_current() -> bytes:
 
 
 def ingest_date(
-    day: date, mode: str, store: RawStore, today: date | None = None
+    day: date, mode: str, store: RawStore, wh: Warehouse, today: date | None = None
 ) -> None:
     """Load the snapshot for one logical date (used by CLI and Airflow DAG).
 
@@ -213,16 +186,16 @@ def ingest_date(
     if raw is None:
         if day == today:
             raw = fetch_current()
-            check_not_stale(day, raw)  # before MinIO/Postgres see it
+            check_not_stale(day, raw, wh)  # before the store and raw table see it
             source_file = "current-gpu-deals.json"
         else:
             raise UpstreamGapError(f"no upstream file for {day}")
-    load_snapshot(day, raw, source_file=source_file, mode=mode, store=store)
+    load_snapshot(day, raw, source_file=source_file, mode=mode, store=store, wh=wh)
 
 
 # ---------------------------------------------------------------- modes
 
-def mode_seed(limit: int | None, store: RawStore) -> None:
+def mode_seed(limit: int | None, store: RawStore, wh: Warehouse) -> None:
     files = sorted(GPU_DATA_DIR.glob("GPU-*.json"))
     if limit:
         files = files[:limit]
@@ -234,14 +207,14 @@ def mode_seed(limit: int | None, store: RawStore) -> None:
             continue
         day = date.fromisoformat(m.group(1))
         load_snapshot(
-            day, path.read_bytes(), source_file=path.name, mode="seed", store=store
+            day, path.read_bytes(), source_file=path.name, mode="seed", store=store, wh=wh
         )
         print(f"  {day} ok")
 
 
-def mode_daily(day: date, today: date, store: RawStore) -> None:
+def mode_daily(day: date, today: date, store: RawStore, wh: Warehouse) -> None:
     try:
-        ingest_date(day, load_mode(day, today), store, today)
+        ingest_date(day, load_mode(day, today), store, wh, today)
     except UpstreamGapError as exc:
         # A gap is upstream's fault, not a pipeline failure; verify catches real emptiness.
         logger.warning("skipped %s: %s", day, exc)
@@ -250,19 +223,20 @@ def mode_daily(day: date, today: date, store: RawStore) -> None:
     print(f"daily: {day} ok, raw file at {store.uri(minio_key(day))}")
 
 
-def mode_backfill(start: date, end: date, store: RawStore, force: bool = False) -> None:
+def mode_backfill(
+    start: date, end: date, store: RawStore, wh: Warehouse, force: bool = False
+) -> None:
     loaded: set[date] = set()
     if not force:
-        conn = get_conn()
-        try:
-            ensure_schema(conn)
-            loaded = already_loaded(conn)
-        finally:
-            conn.close()
-        # A day counts as loaded only if the target store has its file too.
-        # Postgres alone isn't enough: after a local backfill it holds every
-        # day, and a first `backfill --gcs` would then upload nothing.
-        loaded &= stored_dates(store)
+        # A day counts as loaded once the target store has its file. A stored
+        # file without raw rows is landed from the stored bytes, not refetched:
+        # that turns the files already in GCS into NDJSON, and keeps days that
+        # came from current-gpu-deals.json, which the archive may lack.
+        loaded = stored_dates(store)
+        for day in stored_without_rows(start, end, loaded, wh.raw_days(SOURCE)):
+            raw = store.read_bytes(minio_key(day))
+            land_snapshot(day, raw, f"GPU-{day.isoformat()}.json", "backfill", wh)
+            print(f"  {day} landed from {store.uri(minio_key(day))}")
 
     day = start
     while day <= end:
@@ -270,7 +244,7 @@ def mode_backfill(start: date, end: date, store: RawStore, force: bool = False) 
             day += timedelta(days=1)
             continue
         try:
-            ingest_date(day, mode="backfill", store=store)
+            ingest_date(day, mode="backfill", store=store, wh=wh)
             print(f"  {day} ok")
         except UpstreamGapError:
             print(f"  {day} upstream gap (404), skipped")
@@ -290,7 +264,7 @@ def main() -> None:
     gcs.add_argument(
         "--gcs",
         action="store_true",
-        help="land raw files in the GCS bucket (GCS_BUCKET) instead of local MinIO",
+        help="use GCS and BigQuery (GCS_BUCKET, BQ_DATASET) instead of MinIO and Postgres",
     )
 
     sp = sub.add_parser("seed", parents=[gcs], help="load local data/GPU/*.json files")
@@ -304,7 +278,7 @@ def main() -> None:
         help="logical snapshot date YYYY-MM-DD (default: today)",
     )
 
-    sp = sub.add_parser("verify", help="check the row count of one day's snapshot")
+    sp = sub.add_parser("verify", parents=[gcs], help="check the row count of one day's snapshot")
     sp.add_argument(
         "--date",
         type=date.fromisoformat,
@@ -335,25 +309,27 @@ def main() -> None:
     sp.add_argument(
         "--force",
         action="store_true",
-        help="reload dates that are already in raw.gpu_deals",
+        help="reload dates that are already in the target store",
     )
 
     args = p.parse_args()
     today = date.today()
-    # verify only reads Postgres, so it has no --gcs flag and needs no store.
+    wh = get_warehouse(gcs=args.gcs)
+    wh.ensure("raw")
+    # verify only reads the raw table, so it needs no store.
     store = get_store(gcs=args.gcs) if args.mode != "verify" else None
     if args.mode == "seed":
-        mode_seed(args.limit, store)
+        mode_seed(args.limit, store, wh)
     elif args.mode == "daily":
-        mode_daily(args.date or today, today, store)
+        mode_daily(args.date or today, today, store, wh)
     elif args.mode == "verify":
-        verify_snapshot(args.date or today, args.min_rows)
+        verify_snapshot(args.date or today, wh, args.min_rows)
     elif args.mode == "backfill":
         start = args.start or FIRST_KNOWN_DATE
         end = args.end or today
         if start > end:
             p.error(f"--start {start} is after --end {end}")
-        mode_backfill(start, end, store, args.force)
+        mode_backfill(start, end, store, wh, args.force)
 
 
 if __name__ == "__main__":
