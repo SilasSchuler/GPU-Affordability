@@ -14,50 +14,26 @@ Fields used from the GPU JSON: `title`, `brand`, `price`, `currency`, `condition
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph sources [Sources]
-        GH["GPU deals<br/>(GitHub, daily JSON)"]
-        EP["Epoch AI models<br/>(CSV download)"]
-    end
+### Architecture v1.0
 
-    subgraph local ["Local docker stack only, also for --gcs runs"]
-        KE["Kestra<br/>5 scheduled flows"]
-        ML["MLflow<br/>gpu-buy-wait@champion"]
-    end
+![Architecture v1.0](images/architecture_v1.0.svg)
 
-    subgraph raw [Raw layer, immutable]
-        OBJ[("Untouched files<br/>MinIO 'raw' / GCS bucket")]
-        PGRAW[("Raw rows + ingestion_log<br/>Postgres 'raw' / NDJSON in GCS,<br/>read by BigQuery external tables")]
-    end
+The production path runs with `--gcs`, the default in every Kestra flow: ingestion uploads each source file from memory straight to the GCS bucket, BigQuery reads the NDJSON copies in place through external tables, and the SQL builds the curated tables in the same dataset. Ingestion never stores a file on local disk before the upload. Each storage box also has a local twin for development and tests (MinIO for GCS, Postgres for BigQuery); a run uses one of the two, and the CLI defaults to the local one. Kestra and MLflow run only in the local docker stack: with `--gcs`, the local Kestra starts the task containers, and they write to GCS and BigQuery.
 
-    subgraph staging [Staging: Postgres 'staging' / BigQuery dataset]
-        STG[("model_releases")]
-        STGD[("gpu_deals")]
-        DAILY[("gpu_daily_prices")]
-    end
+### Evolution from v0.1
 
-    MART[("mart.gpu_buy_wait<br/>Postgres / BigQuery")]
+The [v0.1 pitch](images/architecture_v0.1.png) planned: sources → batch ingestion (Airflow) → Postgres → GCS (raw) → transform in BigQuery → one curated Buy/Wait table, with Terraform for the bucket and dataset.
 
-    GH --> KE
-    EP --> KE
-    KE --> OBJ
-    KE --> PGRAW
-    PGRAW --> STG
-    PGRAW --> STGD
-    STG -- "release lookup" --> STGD
-    STGD --> DAILY
-    DAILY -- train --> ML
-    ML -- predict --> MART
-    DAILY --> MART
-```
-
-Each storage box exists twice: in the local docker stack (MinIO + Postgres, the default) and in the cloud (GCS + BigQuery, with `--gcs`). A run uses one of the two. Kestra and MLflow run only in the local docker stack: with `--gcs`, the local Kestra starts the task containers, and they write to GCS and BigQuery.
-
-Changes since the [v0.1 pitch](images/architecture_v0.1.png):
-- MinIO and Postgres stand in for GCS and BigQuery during local runs. MinIO speaks the same S3 API as GCS. See [Cloud runs](#cloud-runs---gcs) for the `--gcs` path.
-- Kestra orchestrates the pipelines. Each flow task calls one CLI command from `src/`.
-- The Epoch CSV comes from a stable download URL, and a hash check skips unchanged files. You don't scrape or export it by hand.
+| Part | v0.1 (pitch) | v1.0 (now) |
+|---|---|---|
+| Orchestration | Airflow | Kestra, 5 scheduled flows; each task runs one CLI command from `src/` in the `gpu-ingestion` container |
+| Raw landing | Postgres first, then copied to GCS | Straight to GCS. Postgres (and MinIO) remain only as the local development twin |
+| Raw format in the lake | not specified | Untouched source file + one NDJSON copy per day, which BigQuery reads in place (external tables, partitioned by folder) |
+| Release calendar | hand-compiled CSV | Epoch AI download URL; a sha256 check skips unchanged files |
+| Transformation | "Transform (BigQuery)" | SQL per dialect in `src/warehouse/sql/`; each build in one BigQuery transaction, with row-count and reject-share checks |
+| Curated output | one Buy/Wait table | Three staging tables (dimension, fact, aggregate fact, see [Data model](#data-model)) and the mart `mart_gpu_buy_wait` |
+| Model | not in the pitch | Five candidates compared weekly in MLflow; only a version that passes the quality gate becomes `champion` and scores the daily mart |
+| Terraform | bucket + dataset | bucket + dataset + `gpu-pipeline` service account with data-only roles |
 
 ## Project layout
 
@@ -140,7 +116,7 @@ uv run python -m src.ingestion.gpu_deals verify                    # fail if tod
 | `gpu_deals backfill` | `--start` (default 2025-09-19), `--end` (default today), `--force` | fetches every date in the range that the target store lacks, and lands a stored file without raw rows from the stored bytes; `--force` refetches every date |
 | `gpu_deals seed` | `--limit` | loads pre-downloaded files from `data/GPU/` (git-ignored; use `backfill` unless you downloaded them) |
 
-Network and HTTP errors exit non-zero, and Kestra retries the task (3 attempts, 5 minutes apart). `--min-rows` defaults to `MIN_EXPECTED_ROWS` from `.env` (1000) here and in `transformation.gpu_deals build`.
+Network and HTTP errors exit non-zero, and Kestra retries the task 5 minutes later (`maxAttempt: 2`; 3 for the span rebuild in `gpu_deals_daily`). `verify_snapshot` and `train_and_register` have no retry: a rerun can't change a row count or a failed quality gate. `--min-rows` defaults to `MIN_EXPECTED_ROWS` from `.env` (1000) here and in `transformation.gpu_deals build`.
 
 To run a command inside docker without local Python: `docker compose --profile ingest run --rm ingestion src.ingestion.gpu_deals daily`.
 
@@ -192,6 +168,33 @@ A partition is a slice of a table by day. A query that filters on the partition 
 | `mart_gpu_buy_wait` | `snapshot_date` | `chipset` | `predict` replaces one day by loading into that partition (`mart_gpu_buy_wait$YYYYMMDD`, `WRITE_TRUNCATE`); readers filter on the latest day and a GPU |
 
 At this size partitioning saves little money: a full `gpu_deals build --gcs` reads all NDJSON files, about 0.6 GB for the history so far, inside BigQuery's free monthly query allowance. The partitions let the per-day steps replace one day in a single operation, and they keep the cost of a daily run flat as the history grows. A table can hold up to 10,000 partitions, enough for 27 years of daily data.
+
+## Data model
+
+The curated layer is a small star schema around one fact table. Names below are the BigQuery tables; in Postgres, `staging_gpu_deals` is `staging.gpu_deals`, and so on.
+
+| Table | Role | Grain (one row is …) | Supports |
+|---|---|---|---|
+| `staging_model_releases` | dimension | one AI model release (`model_name`, `release_date`) | the "days since the last AI model release" and "releases in the last 30/90 days" features; analysis of prices around release dates |
+| `staging_gpu_deals` | fact | one distinct listing on one snapshot day | price analysis per listing (price, price per GB, condition, shop); the source for the daily series. Joins `staging_model_releases` on `model_release_id` |
+| `staging_gpu_daily_prices` | aggregate fact | one GPU type (`chipset`, `condition_group`) on one `snapshot_date` | price series per GPU type: trends, dashboards, and the features and labels of the Buy/Wait model |
+| `mart_gpu_buy_wait` | data product (mart) | one GPU type (`chipset`, `condition_group`) on one `snapshot_date` | the daily answer for buyers: `Buy Now` / `Wait`, ranked, with price context and the model version that produced it |
+
+- **Measures:** `price`, `price_per_gb` (deals); `median_price`, `p25_price`, `min_price`, `n_listings`, `median_price_per_gb` (daily prices); `wait_score` (mart).
+- **Dimensions:** `staging_model_releases` is the only dimension table. GPU type (`chipset`, `condition`) and `brand` stay as degenerate dimensions in the fact rows: the source sends them as free text per listing, and a separate GPU table would hold no extra attributes. The date is a plain `DATE`/`TIMESTAMP` column (the partition column); BigQuery's date functions replace a date dimension.
+- **Raw layer** (`raw_*`): not modelled. It holds the source records as delivered (`payload` JSON string) plus the ingestion log, so any curated table can be rebuilt from it.
+
+Example: average price per GB of used cards in the 30 days after each model release.
+
+```sql
+SELECT r.model_name, r.release_date, ROUND(AVG(d.price_per_gb), 2) AS avg_price_per_gb
+FROM `<project>.gpu_analytics.staging_gpu_deals` d
+JOIN `<project>.gpu_analytics.staging_model_releases` r ON d.model_release_id = r.id
+WHERE d.condition = 'Used' AND d.days_since_llm_release <= 30
+GROUP BY r.model_name, r.release_date
+ORDER BY r.release_date DESC
+LIMIT 10;
+```
 
 ## Transformation
 
@@ -294,7 +297,7 @@ Open the UI at [http://localhost:8081](http://localhost:8081) (`KESTRA_PORT`) an
 | `gpu_deals_relink_weekly` | Sunday, 08:00 | rebuilds all of `staging.gpu_deals`, so older deals link to releases Epoch added after their load |
 | `training_weekly` | Monday, 08:00 | rebuilds `staging.gpu_daily_prices`, trains and compares the models, registers the best in MLflow (`champion` only if it passes the quality gate) |
 
-The deal transform links each listing to a release, so `epoch_models_daily` must finish before `gpu_deals_daily` starts; the schedules leave one hour between them. On a fresh setup, execute `epoch_models_daily` by hand first, then `gpu_deals_daily` with `backfill` on. Full rebuilds of `staging.gpu_deals` time out after one hour. Each flow queues a second execution until the first one ends. If Kestra was down at a scheduled time, it runs the last missed execution when it starts again.
+The deal transform links each listing to a release, so `epoch_models_daily` must finish before `gpu_deals_daily` starts; the schedules leave one hour between them. On a fresh setup, execute `epoch_models_daily` by hand first, then `gpu_deals_daily` with `backfill` on. Full rebuilds of `staging.gpu_deals` time out after one hour. Every flow except `training_weekly` queues a second execution until the first one ends (`concurrency: limit 1, QUEUE`). If Kestra was down at a scheduled time, it runs the last missed execution when it starts again.
 
 To run `gpu_deals_daily` by hand, open the flow and click **Execute**. The inputs pick the mode:
 
