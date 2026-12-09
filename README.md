@@ -280,6 +280,72 @@ WHERE snapshot_date = (SELECT max(snapshot_date) FROM mart.gpu_buy_wait)
 ORDER BY rank_in_day;
 ```
 
+## Verify
+
+The per-table checks count one day, 2026-10-20, in each curated table. `gpu_buy_wait` gets a new day every morning, so its check counts the latest day instead. The expected counts below come from a full backfill.
+
+*Every command runs unchanged in bash (Linux, macOS) and in PowerShell (Windows).*
+
+### Postgres
+
+Use the user and database from your `.env`.
+
+```shell
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT count(*) FROM staging.model_releases WHERE release_date <= '2026-10-20'"
+# expected: 648 (releases on or before that day)
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT count(*) FROM staging.gpu_deals WHERE scraped_at::date = '2026-10-20'"
+# expected: 2360
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT count(*) FROM staging.gpu_daily_prices WHERE snapshot_date = '2026-10-20'"
+# expected: 113
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT max(snapshot_date), count(*) FROM mart.gpu_buy_wait WHERE snapshot_date = (SELECT max(snapshot_date) FROM mart.gpu_buy_wait)"
+# expected: 110 (latest day 2026-12-06 at time of writing)
+```
+
+Checks across all days:
+
+```shell
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT count(*), count(DISTINCT snapshot_date) FROM raw.gpu_deals"
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT count(*) FROM staging.model_releases"
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT source, mode, status, rows_loaded FROM raw.ingestion_log ORDER BY id DESC LIMIT 10"
+docker compose exec -T postgres psql -U sharedUser -d gpu -c "SELECT count(*), count(model_release_id) FROM staging.gpu_deals"
+```
+
+Expected after the **full backfill** (a single daily run loads one date, ~3.8k raw rows):
+- `raw.gpu_deals`: about 1.3M rows across 350+ dates (the upstream archive has 352 dates at time of writing, with gaps).
+- `staging.model_releases`: at least 628 rows (628 from the bundled CSV, 629 from the live CSV at time of writing).
+- `raw.ingestion_log`: `success` rows for both sources.
+- `staging.gpu_deals`: both counts > 0. They match when every deal has a prior release, which holds for the 2025+ data.
+
+To list the MinIO buckets from the host:
+
+```shell
+uv run python -c "from src.ingestion.storage import get_client; print(sorted(b['Name'] for b in get_client().list_buckets()['Buckets']))"
+```
+
+### BigQuery (`--gcs`)
+
+Replace `<project>` with the project from `terraform.tfvars`. Run `bq` as the `gpu-pipeline` account or as an account with read access to the dataset.
+
+```shell
+bq query --use_legacy_sql=false 'SELECT COUNT(*) FROM `<project>.gpu_analytics.staging_model_releases` WHERE release_date <= DATE(2026, 10, 20)'
+# expected: 648 (releases on or before that day)
+bq query --use_legacy_sql=false 'SELECT COUNT(*) FROM `<project>.gpu_analytics.staging_gpu_deals` WHERE DATE(scraped_at) = DATE(2026, 10, 20)'
+# expected: 2360
+bq query --use_legacy_sql=false 'SELECT COUNT(*) FROM `<project>.gpu_analytics.staging_gpu_daily_prices` WHERE snapshot_date = DATE(2026, 10, 20)'
+# expected: 113
+bq query --use_legacy_sql=false 'SELECT MAX(snapshot_date), COUNT(*) FROM `<project>.gpu_analytics.mart_gpu_buy_wait` WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM `<project>.gpu_analytics.mart_gpu_buy_wait`)'
+# expected: 110 (latest day 2026-12-08 at time of writing)
+```
+
+Checks across all days:
+
+```shell
+bq query --use_legacy_sql=false 'SELECT COUNT(*), COUNT(DISTINCT snapshot_date) FROM `<project>.gpu_analytics.raw_gpu_deals`'
+bq query --use_legacy_sql=false 'SELECT COUNT(*) FROM `<project>.gpu_analytics.staging_model_releases`'
+bq query --use_legacy_sql=false 'SELECT source, mode, status, rows_loaded FROM `<project>.gpu_analytics.raw_ingestion_log` ORDER BY started_at DESC LIMIT 10'
+bq query --use_legacy_sql=false 'SELECT COUNT(*), COUNT(model_release_id) FROM `<project>.gpu_analytics.staging_gpu_deals`'
+```
+
 ## Kestra
 
 Open the UI at [http://localhost:8081](http://localhost:8081) (`KESTRA_PORT`) and log in with `KESTRA_USER` and `KESTRA_PASSWORD` from `.env`. Kestra loads the flows from `containers/kestra/flows/` into the namespace `gpu` when it starts.
@@ -311,40 +377,6 @@ To run `gpu_deals_daily` by hand, open the flow and click **Execute**. The input
 
 A span or backfill skips upstream gaps and has no per-day check; the `--min-rows` check of the full rebuild guards staging instead. A single-day run replaces its date anyway, so it ignores `force`.
 
-## Verify
-
-Run these queries against the compose Postgres (use the user and database from your `.env`):
-
-```bash
-docker compose exec -T postgres psql -U sharedUser -d gpu <<'SQL'
-SELECT count(*), count(DISTINCT snapshot_date) FROM raw.gpu_deals;
-SELECT count(*) FROM staging.model_releases;
-SELECT source, mode, status, rows_loaded FROM raw.ingestion_log ORDER BY id DESC LIMIT 10;
-SELECT count(*), count(model_release_id) FROM staging.gpu_deals;
-SQL
-```
-
-Expected after the **full backfill** (a single daily run loads one date, ~3.8k raw rows):
-- `raw.gpu_deals`: about 1.3M rows across 350+ dates (the upstream archive has 352 dates at time of writing, with gaps).
-- `staging.model_releases`: at least 628 rows (628 from the bundled CSV, 629 from the live CSV at time of writing).
-- `raw.ingestion_log`: `success` rows for both sources.
-- `staging.gpu_deals`: both counts > 0. They match when every deal has a prior release, which holds for the 2025+ data.
-
-For a cloud run, the same checks in BigQuery (replace `<project>`):
-
-```sql
-SELECT COUNT(*), COUNT(DISTINCT snapshot_date) FROM `<project>.gpu_analytics.raw_gpu_deals`;
-SELECT COUNT(*) FROM `<project>.gpu_analytics.staging_model_releases`;
-SELECT source, mode, status, rows_loaded FROM `<project>.gpu_analytics.raw_ingestion_log` ORDER BY started_at DESC LIMIT 10;
-SELECT COUNT(*), COUNT(model_release_id) FROM `<project>.gpu_analytics.staging_gpu_deals`;
-```
-
-To list the MinIO buckets from the host:
-
-```bash
-uv run python -c "from src.ingestion.storage import get_client; print(sorted(b['Name'] for b in get_client().list_buckets()['Buckets']))"
-```
-
 ## Known limitations
 
 - Epoch AI publishes the current CSV without history. `epoch_models fetch --date` with an old date downloads today's CSV and stores it under that date, so use it for the latest snapshot only. You can backfill the dated GPU archive.
@@ -372,21 +404,3 @@ pgAdmin connection: host `postgres`, port `5432`, user `sharedUser`, password fr
 ## Attribution
 
 Epoch AI licenses the model data as CC-BY. Cite *Epoch AI, 'Data on AI Models', epoch.ai/data/ai-models*.
-
-## Initial Plan
-
-#### W7 Midterm
-- Ingestion pipeline (4); local storage/schema (2); Docker/reproducible environment (3); README for peer reproducibility; oral defence (both team members).
-
-Silas: local storage (S3), Docker environment, MLflow.
-Natalie: ingestion.
-Shared: reproducibility, README.
-
-#### W14
-- Terraform/cloud infrastructure (3); cloud ingestion (3); transformation and warehouse design (3); orchestration, reliability and data quality (2); documentation, security and reproducibility (2); peer review; oral defence.
-
-Silas: transformation and warehouse design, cloud ingestion.
-Natalie: Terraform/cloud infrastructure, orchestration, reliability and data quality.
-Shared: documentation, security and reproducibility.
-
-Optional: compare classification with a prognosis model predicting the next day.
